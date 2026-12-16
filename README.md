@@ -5,7 +5,7 @@ Research code for **fuzzing collaborative perception systems**.
 ```
 CIRFUZZ/
 ├── CIRFUZZING/        # the fuzzing tool: cps_fuzz.py + helpers
-├── road_prediction/   # builds the semantic road dataset with SalsaNext
+├── road_prediction/   # builds the semantic road dataset
 └── V2V4Real/          # OpenCOOD-based collaborative perception stack
 ```
 
