@@ -1,6 +1,6 @@
 # CIRFUZZ
 
-<img width="1566" height="510" alt="image" src="https://github.com/user-attachments/assets/65f0e59f-e393-4e59-b69c-b57594f9e605" />
+<img width="750" height="250" alt="image" src="https://github.com/user-attachments/assets/65f0e59f-e393-4e59-b69c-b57594f9e605" />
 
 CIRFUZZ is a fuzzer for collaborative 3D object detection. We use it to find
 *collaboration-induced regressions* (CIRs). 
