@@ -202,7 +202,11 @@ models, the `inference.py --compare_ego_v2x` entry point used by the fuzzer, and
 the `hypes_yaml/` model configs. Code only — checkpoints and logs are excluded.
 
 ---
+## 4. `Pretrained Model Weights`
 
+Pretrained model weights are hosted on Figshare (link: https://figshare.com/s/f894a46df20fd29e8cdb). This resource contains the checkpoint files saved after training the various models in the V2V4Real/ collaborative perception stack (i.e., the collaborative perception models configured under opencood/), and is intended for direct loading by inference, experiment reproduction, and entry points such as inference.py --compare_ego_v2x.
+
+---
 ## Notes
 
 - All `_assets/` ShapeNet meshes and model checkpoints must be present locally
