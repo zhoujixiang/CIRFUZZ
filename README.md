@@ -1,217 +1,130 @@
 # CIRFUZZ
 
-Research code for **fuzzing collaborative perception systems**.
+<img width="1566" height="510" alt="image" src="https://github.com/user-attachments/assets/65f0e59f-e393-4e59-b69c-b57594f9e605" />
 
-```
-CIRFUZZ/
-├── CIRFUZZING/        # the fuzzing tool: cps_fuzz.py + helpers
-├── road_prediction/   # builds the semantic road dataset
-└── V2V4Real/          # OpenCOOD-based collaborative perception stack
-```
+CIRFUZZ is a fuzzer for collaborative 3D object detection. We use it to find
+*collaboration-induced regressions* (CIRs). 
 
----
+## Installation
 
-## 1. `CIRFUZZING/cps_fuzz.py` — the fuzzer
+Test case generation requires Python 3.7 or later and the following packages.
 
-### What it does
-
-`cps_fuzz.py` fuzzes a collaborative perception model by **editing the objects a
-collaborating agent reports on the road**, then measuring how much the ego vs
-collaborative perception *disagrees* afterwards. Mutations happen in a
-configurable road region so that inserted/deleted objects look plausible to the
-model.
-
-Two mutation primitives are used:
-
-| Operation | Effect |
-|-----------|--------|
-| **insert** | Adds a synthetic vehicle (ShapeNet mesh) onto a road region of the collaborating agent's point cloud + YAML annotation. |
-| **delete** | Removes an existing collaborating‑agent vehicle from the point cloud + YAML, optionally filling the resulting lidar shadow with sampled road points. |
-
-Each mutated scene is written out as a self‑contained OpenCOOD case
-(`velodyne/*.pcd` + `*.yaml` per agent), so it can be fed straight to
-`V2V4Real/opencood/tools/inference.py`.
-
-**Search processes** (`--process`):
-
-- `fuzz` — greedy/beam search: at every step keep the candidate with the
-  highest fitness as the seed for the next step.
-- `random` — same candidate generation, but sample a random candidate instead.
-- `both` — every selected frame is processed once by each strategy
-  (a controlled comparison between guided and random search).
-
-### Requirements
-
-`cps_fuzz.py` itself needs:
-
-```
-python >= 3.7
-numpy, pyyaml, open3d, matplotlib
+```bash
+python -m pip install numpy pyyaml open3d matplotlib
 ```
 
-Inference (`--run-inference`) additionally shells out to
-`V2V4Real/opencood/tools/inference.py`, which needs the full OpenCOOD/torch
-stack — see [V2V4Real/requirements.txt](V2V4Real/requirements.txt) and run it in
-the project's `v2v4real` conda env.
+To run the perception models, set up the `v2v4real` environment with PyTorch and
+the [V2V4Real dependencies](V2V4Real/requirements.txt). Use the copy of
+[V2V4Real](V2V4Real/) in this repository. We added `--compare_ego_v2x` to
+[the inference script](V2V4Real/opencood/tools/inference.py) to evaluate each
+scene with and without collaboration.
 
-> **Layout assumption:** the script treats its own parent directory as the repo
-> root and expects `V2V4Real/` to be a sibling of `CIRFUZZING/` (it is, in this
-> repo). Override with `--inference-script` if you move things around.
+## Data preparation
 
-### Quick start
+Download the [V2V4Real test set](https://github.com/ucla-mobility/V2V4Real#data-download)
+in OPV2V format. Set `--dataset-dir` to the directory containing the test
+scenarios. By default, agent `0` is the ego vehicle and agent `1` is the collaborator.
+
+We use FRNet to extract road points. To generate the labels, set the dataset
+paths for [road_prediction](road_prediction/) and run the following command
+from the repository root.
+
+```bash
+(cd road_prediction && python dataset_init.py)
+```
+
+The script writes per-point labels to `predictions/*.label`. You can inspect
+them with [frnet_visualize_road.py](road_prediction/tools/frnet_visualize_road.py).
+If no labels are available, the fuzzer estimates the road surface from ground points.
+
+For vehicle insertion, download a car mesh from [ShapeNet](https://huggingface.co/ShapeNet)
+and specify its location with `--mesh-path`. You can skip this step for deletion.
+
+### Pretrained models
+
+Download the [model checkpoints](https://figshare.com/s/f894a46df20fd29e8cdb)
+and place each checkpoint (`*epoch*.pth`) in the same directory as its
+corresponding `config.yaml`. Pass this directory to `--model-dir`.
+
+Some configuration files contain absolute paths. Check
+[CIRFUZZING/config/dataset_config.yml](CIRFUZZING/config/dataset_config.yml)
+and the `root_dir` and `validate_dir` entries in the relevant
+[model configuration](V2V4Real/opencood/hypes_yaml/) before running the experiments.
+
+## Usage
+
+### Generate a test case
+
+Start with vehicle deletion on a single frame. This example requires neither
+a mesh nor a model checkpoint. The script still expects a model directory.
 
 ```bash
 cd CIRFUZZING
+DATA_DIR=/path/to/v2v4real/test
+MODEL_DIR=/path/to/early_fusion_model
 
-# 1) generate fuzzing cases only (no model inference)
 python cps_fuzz.py \
-    --model-dir /path/to/opencood/logs/point_pillar_coalign_v2v4real \
-    --iterations  \
-    --process both \
-    --ops-per-case \
-    --candidates-per-step  \
-    --mutation-region  \
-    --output-dir 
+    --dataset-dir "$DATA_DIR" \
+    --model-dir "$MODEL_DIR" \
+    --iterations 1 \
+    --process random \
+    --operations delete \
+    --candidates-per-step 1 \
+    --fill-delete-shadow \
+    --output-dir ./fuzz_out/demo
+```
 
-# 2) same, but run the model on every candidate and keep only cases that
-#    increase the ego/collaborator error over the unmutated baseline
+If the sampled frame has no vehicle in the selected region, try another frame
+with `--frames scenario/frame`. For a successful deletion, compare the original
+scene in `fuzz_out/demo/baseline_cases/` with the modified scene in
+`fuzz_out/demo/valid_cases/`. The fuzzer removes the vehicle from the point
+cloud and its YAML annotation. With `--fill-delete-shadow`, it also samples
+road points to fill the area previously occluded by the vehicle.
+
+### Run CIRFUZZ
+
+The following example uses an early fusion model. Run it from the same
+`CIRFUZZING` directory with the paths set above.
+
+```bash
+conda activate v2v4real
+MESH_PATH=/path/to/car.obj
+
 python cps_fuzz.py \
-    --model-dir /path/to/opencood/logs/point_pillar_coalign_v2v4real \
-    --iterations  \
-    --process fuzz \
+    --dataset-dir "$DATA_DIR" \
+    --model-dir "$MODEL_DIR" \
+    --mesh-path "$MESH_PATH" \
     --run-inference \
     --fusion-method early \
-    --output-dir ./fuzz_out/run1_infer
+    --process fuzz \
+    --operations both \
+    --mutation-region coop_only_outside \
+    --iterations 10 \
+    --ops-per-case 3 \
+    --candidates-per-step 5 \
+    --seed 0 \
+    --output-dir ./fuzz_out/early
 ```
 
-`--model-dir` is an OpenCOOD log directory (it must contain `config.yaml` and at
-least one `*epoch*.pth` checkpoint when `--run-inference` is used).
+For each of the 10 sampled frames, CIRFUZZ performs three mutation steps.
+At each step, it generates up to five candidates and selects the one with the
+highest fitness for the next step. With `--process random`, the fuzzer picks
+the next candidate at random. Use `--process both` to run both strategies on
+the same frames.
 
-### CLI reference
+The default region is `coop_only_outside`. Use `--mutation-region overlap`
+to test the area covered by both LiDARs, or `--mutation-region ego_only` to
+modify only the ego vehicle's data outside the collaborator's range.
+Run `python cps_fuzz.py --help` for the full list of options.
 
-**Required**
+### Inspect the results
 
-| Flag | Description |
-|------|-------------|
-| `--model-dir` | OpenCOOD model/log directory under test. |
-| `--iterations` | Number of fuzzing iterations (frames sampled). |
+In the example above, `fuzz_out/early/fuzz_manifest.yaml` records the mutations
+and fitness scores for each frame. All valid candidates are saved in
+`valid_cases/`. Candidates with higher fitness than the original frame are
+also copied to `interesting_cases/`.
 
-**Search / mutation**
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--process` | `fuzz` | `fuzz`, `random`, or `both`. |
-| `--ops-per-case` | `1` | Mutation steps per selected scene (beam‑search depth). |
-| `--candidates-per-step` | `5` | Distinct offspring generated per step. |
-| `--operations` | `both` | `insert`, `delete`, or `both` (chosen 50/50 at each step). |
-| `--insert-prob` | `0.5` | Kept for compatibility; `both` always uses 50/50. |
-| `--mutation-region` | `coop_only_outside` | Where candidates may be placed — see below. |
-| `--max-attempts-per-iteration` | `20` | Rejection‑sampling attempts per candidate. |
-| `--fill-delete-shadow` | off | Fill the lidar shadow left by a deleted vehicle. |
-| `--check-non-road-overlap` | off | Reject insertions overlapping collaborator non‑road points (strict). |
-| `--skip-existing-collision-check` | off | Allow insertions colliding with / occluded by existing YAML vehicles. |
-| `--mesh-path` | auto | Vehicle mesh for insertion (defaults to a ShapeNet mesh under `_assets/`). |
-| `--seed` | `0` | RNG seed. |
-| `--verbose-failures` | off | Print why each mutation attempt was rejected. |
-
-**Data / regions**
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--dataset-dir` | `CIRFUZZING/dataset/v2x_dataset` | Input dataset directory. |
-| `--dataset-format` | `auto` | `auto`, `v2xgen_flat` (`0/yaml`,`1/yaml`), or `opencood` (`scenario/0`,`scenario/1`). |
-| `--frames` | all | Comma‑separated frame filter (`scenario/frame` or `scenario:frame` for OpenCOOD). |
-| `--ego-id` / `--coop-id` | `0` / `1` | Agent IDs. |
-| `--road-source` | `auto` | Use semantic labels when present, else a ground heuristic. |
-| `--road-label` | `7` | Road label id. |
-| `--ego-range` / `--coop-range` | `[-100,-40,-5,100,40,3]` | 6‑tuple lidar extent `[xmin,ymin,zmin,xmax,ymax,zmax]`. |
-| `--voxel-size` | `2.5` | Voxel size used for region bookkeeping. |
-| `--dilation` | `2` | Dilation radius (voxels) for road regions. |
-
-**Inference / fitness**
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--run-inference` | off | Run `inference.py` on generated candidates. |
-| `--inference-script` | `V2V4Real/opencood/tools/inference.py` | Path to the inference entry point. |
-| `--fusion-method` | `early` | `late`, `early`, `intermediate`, `nofusion`. |
-| `--fitness-threshold` | `0.0` | Cases with fitness ≥ threshold are `interesting` (when no baseline). |
-| `--is-sim` | off | Pass `--isSim` to `inference.py`. |
-| `--log-every` | `1` | Inference log frequency. |
-
-**Output**
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--output-dir` | `CIRFUZZING/fuzz_out` | Where cases and the manifest are written. |
-| `--output-timestamp` | `000000` | Timestamp name used inside each generated case. |
-| `--save-visualizations` | off | Save a 3D matplotlib image per valid candidate. |
-| `--show-visualization` | off | Open an interactive Open3D window (needs X11/DISPLAY). |
-
-### Mutation regions
-
-`--mutation-region` selects which road region candidates are drawn from:
-
-- `coop_only_outside` *(default)* — the part of the road that only the
-  collaborating lidar can see; mutations are invisible to the ego sensor, which
-  is where fusion errors are most likely.
-- `overlap` — the ego/collaborator overlap region (both insert and delete here).
-- `ego_only` — only the ego‑side files are mutated, in the region only the ego
-  lidar sees; the collaborating side is left untouched.
-
-### Outputs
-
-```
-<output-dir>/
-├── baseline_cases/       # unmutated copy of every selected frame (for comparison)
-├── valid_cases/          # every generated candidate: pcd + yaml + metadata.yaml + vis
-├── interesting_cases/    # copies of cases whose fitness beat the baseline/threshold
-├── inference_model/      # model dir staged for inference (config + symlinked checkpoints)
-├── inference_staging/    # cases copied into a single dir for one inference call
-├── inference_logs/       # stdout.txt / stderr.txt of the inference run
-└── fuzz_manifest.yaml    # run config + per‑case records (operation, step, fitness, …)
-```
-
-### Helper modules
-
-| File | Role |
-|------|------|
-| `cps_ops.py` | Point‑cloud primitives: `insert_object`, `delete_object`, `load_point_cloud`, mesh scaling, collision/occlusion checks, road segmentation. |
-| `cps_outside_ego.py` | Outside‑ego region logic: 3‑way point classification, pose transforms, and a standalone CLI (`python cps_outside_ego.py`) to prepare/visualise outside‑ego assets. |
-| `config/` | Simulator config (`lidar_config.yml`) and dataset path configs used by the helpers. |
-| `core/`, `utils/` | lidar simulation and shared file/point‑cloud utilities. |
-
----
-
-## 2. `road_prediction/` — dataset builder
-
-Standalone project that turns a raw V2V4Real-style testset into a semantic
-road-segmented dataset using the bundled **FRNet** network
-(`dataset_init.py` → `predictions/*.label`), plus tooling to inspect the result:
-
-- `tools/frnet_infer_labels.py` — per-point FRNet inference → `.label` writer.
-- `tools/frnet_visualize_road.py` — FRNet road prediction → top-down BEV PNG.
-- `tools/compare_road_predictions.py` — side-by-side BEV comparison of two
-  label sets on identical frames.
-
-
-## 3. `V2V4Real/` — collaborative perception stack
-
-OpenCOOD‑based collaborative perception stack (`opencood/`) providing the
-models, the `inference.py --compare_ego_v2x` entry point used by the fuzzer, and
-the `hypes_yaml/` model configs. Code only — checkpoints and logs are excluded.
-
----
-## 4. `Pretrained Model Weights`
-
-Pretrained model weights are hosted on Figshare (link: https://figshare.com/s/f894a46df20fd29e8cdb). This resource contains the checkpoint files saved after training the various models in the V2V4Real/ collaborative perception stack (i.e., the collaborative perception models configured under opencood/), and is intended for direct loading by inference, experiment reproduction, and entry points such as inference.py --compare_ego_v2x.
-
----
-## Notes
-
-- All `_assets/` ShapeNet meshes and model checkpoints must be present locally
-  before running insertion fuzzing or inference; they are not part of this repo.
-- Paths inside the shipped configs are absolute and environment‑specific —
-  adjust `--dataset-dir`, `--model-dir`, `config/dataset_config.yml` and the
-  `V2V4Real/opencood/hypes_yaml/*.yaml` `root_dir`/`validate_dir` entries to
-  match your machine.
+Each case contains the LiDAR scans (`.pcd`) and annotations (`.yaml`) for both
+vehicles. To inspect a particular regression, compare the ego-only and fused
+detections on that case, then check the corresponding frame in `baseline_cases/`
+to see whether the regression was already present before mutation.
