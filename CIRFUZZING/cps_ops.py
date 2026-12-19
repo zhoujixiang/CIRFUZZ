@@ -36,6 +36,7 @@ def _label_ids_by_name(cfg, target_names: List[str]) -> List[int]:
 
 
 def get_label_groups(config_path: Optional[str] = None):
+    """Return semantic label ids grouped by meaning from a SalsaNext data config."""
     cfg = _load_label_config(config_path)
     return {
         "road": _label_ids_by_name(cfg, ["road"]),
@@ -48,6 +49,7 @@ def _split_indices_by_label_groups(
     labels: np.ndarray,
     label_groups: Optional[Dict[str, List[int]]] = None,
 ):
+    """Split point indices into road-related groups based on configured label ids."""
     groups = label_groups or get_label_groups()
     flat = labels.reshape(-1)
 
@@ -70,6 +72,11 @@ def _split_indices_by_label_groups(
 
 
 def load_point_cloud(path: str) -> np.ndarray:
+    """Load a point cloud from a .bin or .pcd file into (N, 4) float32.
+
+    .bin files are raw float32 — each point is [x, y, z, intensity].
+    .pcd  files are read via Open3D; intensity is stored in the R colour channel.
+    """
     ext = os.path.splitext(path)[1].lower()
     if ext == ".bin":
         return np.fromfile(path, dtype=np.float32).reshape(-1, 4)
@@ -85,43 +92,51 @@ def load_point_cloud(path: str) -> np.ndarray:
 
 
 def load_labels(path: str) -> np.ndarray:
+    """Load semantic labels from a .label binary file. Returns (N, 1) uint32."""
     return np.fromfile(path, dtype=np.uint32).reshape(-1, 1)
 
 
 
 def _load_mesh(path: str) -> o3d.geometry.TriangleMesh:
+    """Load a vehicle in local length, width, height axes (Z up)."""
     mesh = o3d.io.read_triangle_mesh(path)
     if mesh.is_empty():
         raise ValueError(f"Failed to load mesh from {path}")
+    if os.path.splitext(path)[1].lower() in (".gltf", ".glb"):
+        size = mesh.get_max_bound() - mesh.get_min_bound()
+        axes = ([[0, 0, -1], [-1, 0, 0], [0, 1, 0]] if size[2] > size[0]
+                else [[1, 0, 0], [0, 0, -1], [0, 1, 0]])
+        mesh.rotate(np.array(axes, dtype=float), center=np.zeros(3))
     return mesh
 
 
-def _mesh_half_height(mesh: o3d.geometry.TriangleMesh) -> float:
-    mn, mx = mesh.get_min_bound(), mesh.get_max_bound()
-    return (mx[2] - mn[2]) / 2.0
-
-
 def _mesh_half_diagonal_xy(mesh: o3d.geometry.TriangleMesh) -> float:
+    """Half of the XY-plane diagonal of the mesh's bounding box."""
     mn, mx = mesh.get_min_bound(), mesh.get_max_bound()
     return math.sqrt((mx[0] - mn[0]) ** 2 + (mx[1] - mn[1]) ** 2) / 2.0
 
 
-def _transform_mesh(
-    mesh: o3d.geometry.TriangleMesh,
-    position: List[float],
-    rz_degree: float,
-) -> o3d.geometry.TriangleMesh:
-    m = copy.deepcopy(mesh)
-    theta = np.radians(rz_degree)
-    R = m.get_rotation_matrix_from_xyz((0.0, 0.0, theta))
-    m.rotate(R, center=m.get_center())
-    m.translate(np.array(position, dtype=np.float64))
-    return m
+def _place_vehicle(mesh, ground, size, yaw_deg, source_to_lidar=None):
+    """Place a local mesh and its box using one pose, optionally in another CAV."""
+    mesh = _scale_mesh_to_extent(mesh, size)
+    center = np.asarray(ground, dtype=float) + [0, 0, size[2] / 2]
+    rotation = Rotation.from_euler("z", yaw_deg, degrees=True)
+    if source_to_lidar is not None:
+        transform = np.asarray(source_to_lidar, dtype=float)
+        center = transform[:3, :3] @ center + transform[:3, 3]
+        rotation = Rotation.from_matrix(transform[:3, :3]) * rotation
+    matrix = rotation.as_matrix()
+    mesh.rotate(matrix, center=np.zeros(3))
+    mesh.translate(center)
+    box = o3d.geometry.OrientedBoundingBox(center, matrix, size)
+    roll, pitch, yaw = rotation.as_euler("xyz", degrees=True)
+    return mesh, box, [-float(roll), float(yaw), -float(pitch)]
 
 
 def _corners_half_diags_centers(
     corners_list: List[np.ndarray],
 ) -> (np.ndarray, np.ndarray):
+    """From a list of (8, 3) corner arrays, return (half_diagonals, centers_xy)."""
     n = len(corners_list)
     diags = np.empty(n, dtype=np.float64)
     cents = np.empty((n, 2), dtype=np.float64)
@@ -133,14 +148,14 @@ def _corners_half_diags_centers(
 
 
 def _corners_extents(corners_list: List[np.ndarray]) -> np.ndarray:
-    extents = []
-    for c in corners_list:
-        lo, hi = np.min(c, axis=0), np.max(c, axis=0)
-        extents.append(hi - lo)
-    return np.asarray(extents, dtype=np.float64)
+    """Full edge lengths for ordered boxes, independent of vehicle heading."""
+    boxes = np.asarray(corners_list, dtype=np.float64)
+    edges = boxes[:, [1, 3, 4]] - boxes[:, :1]
+    return np.linalg.norm(edges, axis=2)
 
 
 def _normalize_box_yaw(yaw_deg: float) -> float:
+    """Normalize yaw to the [-90, 90] range used by this codebase."""
     if yaw_deg > 90.0:
         yaw_deg -= 180.0
     elif yaw_deg <= -90.0:
@@ -149,6 +164,7 @@ def _normalize_box_yaw(yaw_deg: float) -> float:
 
 
 def _corner_yaw_deg(corner: np.ndarray) -> float:
+    """Estimate a box yaw from its corners using PCA in the XY plane."""
     corner = np.asarray(corner, dtype=np.float64)
     if corner.ndim != 2 or corner.shape[0] < 2 or corner.shape[1] < 2:
         return 0.0
@@ -163,6 +179,10 @@ def _corner_yaw_deg(corner: np.ndarray) -> float:
 
 
 def _nearest_vehicle_yaw_at(xy, corners_list):
+    """Return yaw of the nearest existing vehicle to *xy*.
+
+    If no vehicle corners are available, returns (0.0, -1, None).
+    """
     if not corners_list:
         return 0.0, -1, None
 
@@ -183,21 +203,22 @@ def _scale_mesh_to_extent(
     mesh: o3d.geometry.TriangleMesh,
     target_extent: np.ndarray,
 ) -> o3d.geometry.TriangleMesh:
+    """Center the local box at the origin and scale along vehicle axes."""
     m = copy.deepcopy(mesh)
-    obb = m.get_minimal_oriented_bounding_box()
-    src_extent = np.asarray(obb.extent, dtype=np.float64)
-    if np.any(src_extent <= 1e-6):
-        return m
-
-    scale = np.asarray(target_extent, dtype=np.float64) / src_extent
-    center = np.asarray(obb.center, dtype=np.float64)
+    lo, hi = m.get_min_bound(), m.get_max_bound()
+    size = np.asarray(target_extent, dtype=np.float64)
+    if size.shape != (3,) or not np.isfinite(size).all() or np.any(size <= 0):
+        raise ValueError("target_extent must contain three positive full dimensions")
+    if np.any(hi - lo <= 1e-6):
+        raise ValueError("Vehicle mesh has a degenerate axis")
     vertices = np.asarray(m.vertices, dtype=np.float64)
-    vertices = (vertices - center) * scale + center
+    vertices = (vertices - (hi + lo) / 2) * (size / (hi - lo))
     m.vertices = o3d.utility.Vector3dVector(vertices)
     return m
 
 
 def _ordered_bbox_corners(obb: o3d.geometry.OrientedBoundingBox) -> np.ndarray:
+    """Return OBB corners in the standard box-line order used by the demo."""
     center = np.asarray(obb.center, dtype=np.float64)
     rot = np.asarray(obb.R, dtype=np.float64)
     half = np.asarray(obb.extent, dtype=np.float64) / 2.0
@@ -221,6 +242,10 @@ _center_cam = np.array([0.0, 0.0, 0.0], dtype=np.float64)
 
 
 def _lidar_shadow_mesh(mesh: o3d.geometry.TriangleMesh):
+    """Convex hull of *mesh* vertices + their projections 200 m away from origin.
+
+    This volume represents the LiDAR shadow region behind the object.
+    """
     hull = mesh.compute_convex_hull()[0]
     verts = np.asarray(hull.vertices)
     shadow_pts = []
@@ -238,6 +263,7 @@ def _lidar_shadow_mesh(mesh: o3d.geometry.TriangleMesh):
 
 
 def _points_in_mesh_mask(pts: np.ndarray, mesh) -> np.ndarray:
+    """Bool mask: True for points inside *mesh* (ray-cast occupancy test)."""
     tri = o3d.t.geometry.TriangleMesh.from_legacy(mesh)
     scene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(tri)
@@ -252,6 +278,20 @@ def get_shadow_mask(
     bg: Union[o3d.geometry.PointCloud, np.ndarray],
     high: float = 0,
 ):
+    """Return (mask, shadow_mesh) where mask[i] is True for background point i
+    that lies in the LiDAR shadow of *obj*.
+
+    Parameters
+    ----------
+    obj : TriangleMesh, PointCloud, or (N,3) ndarray — the occluding object.
+    bg  : PointCloud or (N,3) ndarray — background points to test.
+    high: Z offset for the camera/centre point.
+
+    Returns
+    -------
+    mask        : (M,) bool ndarray, True = occluded.
+    shadow_mesh : TriangleMesh of the shadow volume.法0
+    """
     global _center_cam
     _center_cam[2] = high
 
@@ -284,6 +324,25 @@ def segment_road(
     near_radius: float = 4.0,
     config_path: Optional[str] = None,
 ) -> Dict[str, Union[np.ndarray, None]]:
+    """Segment road surface from a point cloud using semantic labels.
+
+    Semantic label ids are resolved from the configured SalsaNext data config.
+
+    Args:
+        point_cloud:     (N, 3) or (N, 4) point cloud (XYZ or XYZI).
+        semantic_labels: (N,) or (N,1) integer labels.
+        denoise:         Apply outlier removal and alpha-shape reconstruction.
+        sample_points:   Uniform samples from the reconstructed road mesh
+                         (only when *denoise* is True).
+        min_road_points: Minimum road-labelled points required.
+        near_radius:     Discard road points within this XY distance from
+                         origin (helps remove vehicle-self points mis-labelled
+                         as road).
+        config_path:     Optional path to the label config yaml.
+
+    Returns:
+        { "road_pc": (M,3) or None, "non_road_pc": (K,3), "labels": (N,) }
+    """
     if point_cloud.ndim < 2 or point_cloud.shape[1] < 3:
         raise ValueError(f"point_cloud shape {point_cloud.shape} — need (N, 3+)")
     xyz = point_cloud[:, :3]
@@ -328,6 +387,7 @@ def segment_road(
 
 
 def _road_z_at(xy, road_pc):
+    """Z of the nearest road point to (x, y)."""
     d2 = (road_pc[:, 0] - xy[0]) ** 2 + (road_pc[:, 1] - xy[1]) ** 2
     return float(road_pc[np.argmin(d2), 2])
 
@@ -338,6 +398,7 @@ def _road_yaw_at(
     neighborhood_radius: float = 6.0,
     min_points: int = 20,
 ):
+    """Estimate local road heading in degrees from nearby road points using PCA."""
     if road_pc is None or len(road_pc) == 0:
         return 0.0
 
@@ -365,8 +426,8 @@ def _road_yaw_at(
     return _normalize_box_yaw(yaw_deg)
 
 
-def _on_road(mesh_obj, road_pc, non_road_pc, position, threshold=0.1):
-    box = mesh_obj.get_oriented_bounding_box()
+def _on_road(box, road_pc, non_road_pc, position, threshold=0.1):
+    """Require a nearby road point and fewer than three non-road points in the GT box."""
     inside = pc_numpy_2_o3d(non_road_pc).crop(box)
     if len(inside.points) >= 3:
         return False
@@ -375,6 +436,7 @@ def _on_road(mesh_obj, road_pc, non_road_pc, position, threshold=0.1):
 
 
 def _collision_free(xy, half_diag, diags, cents, n_initial):
+    """True if insertion at *xy* doesn't overlap / occlude existing vehicles."""
     for k in range(n_initial):
         yd = abs(cents[k][1] - xy[1])
         d0 = math.sqrt(cents[k][0] ** 2 + cents[k][1] ** 2)
@@ -390,6 +452,7 @@ def _collision_free(xy, half_diag, diags, cents, n_initial):
 
 
 def _occlusion_rates(obj_pcd, point_cloud, vehicle_corners=None):
+    """Occlusion ratio [0,1] against each existing vehicle.  Empty dict = none."""
     if not vehicle_corners:
         return {}
     bg = pc_numpy_2_o3d(point_cloud)
@@ -410,6 +473,7 @@ def _occlusion_rates(obj_pcd, point_cloud, vehicle_corners=None):
 
 
 def _merge_clouds(bg_pc, obj_pcd, mesh, high=0):
+    """Remove bg points in LiDAR shadow of *mesh*, then merge."""
     bg = pc_numpy_2_o3d(bg_pc)
     mask, _ = get_shadow_mask(mesh, bg, high)
     bg.points = o3d.utility.Vector3dVector(np.asarray(bg.points)[~mask])
@@ -428,11 +492,38 @@ def insert_object(
     gt_box: Optional[np.ndarray] = None,
     target_extent: Optional[List[float]] = None,
     occlusion_threshold: float = 0.9,
+    source_to_lidar: Optional[np.ndarray] = None,
 ) -> Dict:
+    """Insert a vehicle mesh into the point cloud at *position*.
+
+    Args:
+        point_cloud:    (N, 4) background point cloud (XYZI).
+        road_pc:        (M, 3) road surface points (from *segment_road*).
+        position:       [x, y] or [x, y, z].  If 2-element, Z is estimated
+                        from the nearest road point.
+        mesh_path:      Path to vehicle mesh file (.gltf / .obj).
+        non_road_pc:    (K, 3) non-road points (for on-road validation).
+        existing_vehicle_corners: List of (8, 3) corner arrays for vehicles
+                                  already in the scene.
+        rz_degree:      Yaw in degrees, inferred from nearby vehicles or the road if omitted.
+        gt_box:         (8, 3) box in _ordered_bbox_corners order.
+        target_extent:  Full vehicle size [length, width, height]. If not given,
+                        infer from existing vehicles or use a sedan default.
+        source_to_lidar: Optional rigid transform from the source of the given
+                         road position and yaw to this LiDAR's coordinates.
+        occlusion_threshold: Abort if any existing vehicle's occlusion ratio
+                             exceeds this value.
+
+    Returns:
+        { "success": bool, "point_cloud": (N',4), "center": (3,),
+          "extent": (3,) half dimensions, "rz_degree": float, "occ_rate": dict,
+          "bbox_corners": (8,3) }
+    """
+    if source_to_lidar is not None and (len(position) != 3 or rz_degree is None):
+        raise ValueError("Cross-view placement requires a 3D ground point and yaw")
     pos = list(position)
     if len(pos) == 2:
         pos.append(_road_z_at(pos, road_pc))
-    pos = list(pos)
 
     mesh_init = _load_mesh(mesh_path)
     if mesh_init.is_empty():
@@ -455,15 +546,10 @@ def insert_object(
         diags, cents = _corners_half_diags_centers(corners)
 
     if gt_box is not None:
-        lo, hi = np.min(gt_box, axis=0), np.max(gt_box, axis=0)
-        mesh_init = _scale_mesh_to_extent(mesh_init, hi - lo)
-    else:
-        if target_extent is None:
-            if corners and len(corners) > 0:
-                target_extent = np.median(_corners_extents(corners), axis=0).tolist()
-            else:
-                target_extent = [4.5, 1.8, 1.5]
-        mesh_init = _scale_mesh_to_extent(mesh_init, np.asarray(target_extent, dtype=np.float64))
+        target_extent = _corners_extents([gt_box])[0]
+    elif target_extent is None:
+        target_extent = (np.median(_corners_extents(corners), axis=0)
+                         if corners else [4.5, 1.8, 1.5])
 
     if rz_degree is None:
         if corners and len(corners) > 0:
@@ -476,11 +562,14 @@ def insert_object(
         else:
             rz_degree = _road_yaw_at(pos, road_pc)
             print(f"Inferred yaw {rz_degree:.1f}° at position {pos[:2]} based on local road heading.")
-    half_h = _mesh_half_height(mesh_init)
-    pos[2] += half_h
-    mesh = _transform_mesh(mesh_init, pos, rz_degree)
+    mesh, obb, angle = _place_vehicle(
+        mesh_init, pos, target_extent, rz_degree, source_to_lidar
+    )
+    ctr = np.asarray(obb.center)
+    extent = np.asarray(obb.extent) / 2.0
+    ground = ctr - np.asarray(obb.R)[:, 2] * extent[2]
 
-    if non_road_pc is not None and not _on_road(mesh, road_pc, non_road_pc, pos):
+    if non_road_pc is not None and not _on_road(obb, road_pc, non_road_pc, ground):
         return {
             "success": False,
             "point_cloud": point_cloud,
@@ -488,7 +577,7 @@ def insert_object(
         }
 
     if corners and len(corners) > 0:
-        xy = mesh.get_center()[:2]
+        xy = ctr[:2]
         half_diag = _mesh_half_diagonal_xy(mesh)
         if not _collision_free(xy, half_diag, diags, cents, len(corners)):
             return {
@@ -521,10 +610,8 @@ def insert_object(
     bg_pcd = pc_numpy_2_o3d(point_cloud)
     pcd_obj = lidar_intensity_convert(bg_pcd, pcd_obj)
 
-    obb = mesh.get_minimal_oriented_bounding_box()
-    visible_obb = pcd_obj.get_oriented_bounding_box()
-    extent = np.asarray(obb.extent) / 2.0
-    ctr = np.asarray(obb.center)
+    visible_obb = (pcd_obj.get_oriented_bounding_box(robust=True)
+                   if len(pcd_obj.points) >= 4 else None)
 
     occ = _occlusion_rates(pcd_obj, point_cloud, corners)
     if any(v >= occlusion_threshold for v in occ.values()):
@@ -535,14 +622,15 @@ def insert_object(
             "occ_rate": occ,
         }
 
-    merged = _merge_clouds(point_cloud, pcd_obj, mesh, pos[2])
+    merged = _merge_clouds(point_cloud, pcd_obj, mesh)
 
     return {
         "success": True,
         "point_cloud": merged,
         "center": ctr,
         "extent": extent,
-        "rz_degree": rz_degree,
+        "rz_degree": angle[1],
+        "angle": angle,
         "occ_rate": occ,
         "bbox_obb": obb,
         "visible_bbox_obb": visible_obb,
@@ -558,6 +646,23 @@ def delete_object(
     fill_shadow: bool = True,
     shadow_sample_points: int = 50000,
 ) -> Dict:
+    """Delete a vehicle from the point cloud using its 3D bounding-box corners.
+
+    When *road_pc* is provided and *fill_shadow* is True, the function
+    reconstructs road points in the LiDAR shadow cast by the removed vehicle,
+    avoiding a hole in the output.
+
+    Args:
+        point_cloud:    (N, 4) background point cloud (XYZI).
+        vehicle_corner: (8, 3) bounding-box corners of the vehicle.
+        road_pc:        (M, 3) road surface (optional, for shadow filling).
+        fill_shadow:    If True (and *road_pc* given), fill the shadow region.
+        shadow_sample_points: Uniform samples from the road mesh for shadow
+                              reconstruction.
+
+    Returns:
+        { "success": bool, "point_cloud": (N',4) }
+    """
     bg_pcd = pc_numpy_2_o3d(point_cloud)
     vehicle_pcd = get_obj_pcd_from_corner(vehicle_corner, bg_pcd)
 
@@ -609,6 +714,7 @@ def delete_object(
 
 
 def _delete_simple(point_cloud, vehicle_corner):
+    """Delete by AABB crop only (no mesh / shadow reconstruction)."""
     lo = np.min(vehicle_corner, axis=0)
     hi = np.max(vehicle_corner, axis=0)
     keep = ~(
@@ -626,6 +732,22 @@ def process_point_cloud(
     operation: str = "segmentation",
     **kwargs,
 ) -> Dict:
+    """Segment road → apply the chosen operation.
+
+    Args:
+        point_cloud:     (N, 4) or (N, 3) point cloud.
+        semantic_labels: (N,) or (N,1) integer labels (40 = road).
+        operation:       "segmentation" | "insert" | "delete"
+
+    For "insert" additional kwargs:
+        position, mesh_path
+
+    For "delete" additional kwargs:
+        vehicle_corner
+
+    Returns:
+        Combined dict from *segment_road* + the operation result.
+    """
     seg = segment_road(point_cloud, semantic_labels)
     out = {**seg, "operation": operation}
 
@@ -657,3 +779,5 @@ def process_point_cloud(
         out.update(result)
 
     return out
+
+
