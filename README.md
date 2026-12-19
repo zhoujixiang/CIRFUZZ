@@ -51,34 +51,6 @@ Some configuration files contain absolute paths. Check
 and the `root_dir` and `validate_dir` entries in the relevant
 [model configuration](V2V4Real/opencood/hypes_yaml/) before running the experiments.
 
-### Training the modified models
-
-The ego-preserving / ego-protected variants use the `*_ego_preserving*.yaml`
-and `*_ego_protect*.yaml` configs in
-[V2V4Real/opencood/hypes_yaml/](V2V4Real/opencood/hypes_yaml/), for example
-`point_pillar_early_fusion_ego_preserving.yaml` and
-`point_pillar_late_ego_protect.yaml`.
-
-Download the V2V4Real train/validate splits, set `root_dir` and `validate_dir`
-in the config, then train from `V2V4Real/` in the `v2v4real` environment:
-
-```bash
-cd V2V4Real
-python -m opencood.tools.train \
-    --hypes_yaml opencood/hypes_yaml/point_pillar_early_fusion_ego_preserving.yaml
-```
-
-Add `--pretrain /path/to/baseline/net_epoch*.pth` to initialize from a baseline
-checkpoint. Checkpoints are saved to `opencood/logs/<name>_<timestamp>/`.
-
-Evaluate with the standard inference script (use the matching `--fusion_method`):
-
-```bash
-python opencood/tools/inference.py \
-    --model_dir opencood/logs/<run_dir> \
-    --fusion_method early \
-    --compare_ego_v2x
-```
 ## Usage
 
 ### Generate a test case
@@ -156,3 +128,32 @@ Each case contains the LiDAR scans (`.pcd`) and annotations (`.yaml`) for both
 vehicles. To inspect a particular regression, compare the ego-only and fused
 detections on that case, then check the corresponding frame in `baseline_cases/`
 to see whether the regression was already present before mutation.
+
+### Training the modified models
+
+The ego-preserving / ego-protected variants use the `*_ego_preserving*.yaml`
+and `*_ego_protect*.yaml` configs in
+[V2V4Real/opencood/hypes_yaml/](V2V4Real/opencood/hypes_yaml/), for example
+`point_pillar_early_fusion_ego_preserving.yaml` and
+`point_pillar_late_ego_protect.yaml`.
+
+Download the V2V4Real train/validate splits, set `root_dir` and `validate_dir`
+in the config, then train from `V2V4Real/` in the `v2v4real` environment:
+
+```bash
+cd V2V4Real
+python -m opencood.tools.train \
+    --hypes_yaml opencood/hypes_yaml/point_pillar_early_fusion_ego_preserving.yaml
+```
+
+Add `--pretrain /path/to/baseline/net_epoch*.pth` to initialize from a baseline
+checkpoint. Checkpoints are saved to `opencood/logs/<name>_<timestamp>/`.
+
+Evaluate with the standard inference script (use the matching `--fusion_method`):
+
+```bash
+python opencood/tools/inference.py \
+    --model_dir opencood/logs/<run_dir> \
+    --fusion_method early \
+    --compare_ego_v2x
+```
