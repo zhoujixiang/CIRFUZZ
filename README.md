@@ -130,6 +130,7 @@ detections on that case, then check the corresponding frame in `baseline_cases/`
 to see whether the regression was already present before mutation.
 
 ### Training the modified models
+<img width="1518" height="420" alt="image" src="https://github.com/user-attachments/assets/e142b50b-3d6e-49f7-8f25-2160331a5cc7" />
 
 The ego-preserving / ego-protected variants use the `*_ego_preserving*.yaml`
 and `*_ego_protect*.yaml` configs in
