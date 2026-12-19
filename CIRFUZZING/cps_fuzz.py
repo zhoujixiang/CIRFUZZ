@@ -58,6 +58,13 @@ class FramePaths:
     coop_label: Optional[Path]
 
 
+@dataclass(frozen=True)
+class SourceFrame:
+    paths: FramePaths
+    data: dict
+    baseline: Optional[dict]
+
+
 def _yaml_loader():
     loader = yaml.Loader
     loader.add_implicit_resolver(
@@ -324,9 +331,11 @@ def vehicle_to_corners(vehicle: dict) -> np.ndarray:
         [ half[0],  half[1],  half[2]],
         [-half[0],  half[1],  half[2]],
     ], dtype=np.float64)
-    yaw = np.radians(vehicle_yaw(vehicle))
-    c, s = np.cos(yaw), np.sin(yaw)
-    rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+    angle = vehicle.get("angle", [0.0, 0.0, 0.0])
+    roll, pitch = (angle[0], angle[2]) if len(angle) >= 3 else (0.0, 0.0)
+    rot = Rotation.from_euler(
+        "xyz", [-roll, -pitch, vehicle_yaw(vehicle)], degrees=True
+    ).as_matrix()
     return (local @ rot.T + center).astype(np.float32)
 
 
@@ -359,25 +368,13 @@ def make_inserted_vehicle(result: dict, ass_id: int) -> dict:
     center = np.asarray(result["center"], dtype=np.float64)
     extent = np.asarray(result["extent"], dtype=np.float64)
     return {
-        "angle": [0.0, float(result.get("rz_degree", 0.0)), 0.0],
+        "angle": result.get("angle", [0.0, float(result.get("rz_degree", 0.0)), 0.0]),
         "ass_id": int(ass_id),
         "center": [0, 0, 0],
         "extent": [float(v) for v in extent.tolist()],
         "location": [float(v) for v in center.tolist()],
         "obj_type": "Car",
     }
-
-
-def transform_yaw_between_frames(
-    yaw_deg: float,
-    source_pose: np.ndarray,
-    target_pose: np.ndarray,
-) -> float:
-    theta = np.radians(yaw_deg)
-    direction = np.array([np.cos(theta), np.sin(theta), 0.0], dtype=np.float64)
-    t_source_to_target = compute_transform(source_pose, target_pose)
-    transformed = t_source_to_target[:3, :3] @ direction
-    return float(np.degrees(np.arctan2(transformed[1], transformed[0])))
 
 
 def delete_vehicle_from_yaml(params: dict, vehicle_key: object):
@@ -621,6 +618,16 @@ def deletion_candidates(
 def _cluster_road_regions(
     points_xy: np.ndarray, voxel_size: float = 4.0
 ) -> np.ndarray:
+    """Assign each point a connected-component label via 2D grid BFS.
+
+    Args:
+        points_xy: (N, 2) array of x-y coordinates.
+        voxel_size: Cell size in metres.  Smaller = finer clusters.
+
+    Returns:
+        (N,) int64 array of cluster IDs.  -1 is used for noise (points in
+        grid cells without any occupied neighbour during BFS).
+    """
     n = points_xy.shape[0]
     if n == 0:
         return np.array([], dtype=np.int64)
@@ -671,6 +678,12 @@ def _cluster_road_regions(
 def _prioritized_order(
     points: np.ndarray, rng: np.random.Generator, voxel_size: float = 1.0
 ) -> np.ndarray:
+    """Return indices into *points* ordered so the largest connected region
+    (by point count) is sampled first.
+
+    Within each region indices are randomly shuffled.  Noise (unclustered)
+    points go last.
+    """
     n = points.shape[0]
     if n == 0:
         return np.array([], dtype=np.int64)
@@ -778,6 +791,14 @@ def save_case_visualization(
     yellow_points: Optional[np.ndarray] = None,
     title: str = "Case",
 ):
+    """Save a single matplotlib 3D image for one mutation step.
+
+    *coop_pc*  — coop point cloud (in coop coordinates) after this step.
+    *boxes*    — list of (8, 3) corner arrays to outline in red.  For an insert
+                 step this is the inserted vehicle's box; for a delete step the
+                 removed vehicle's box.  Passing several boxes lets one image
+                 show every vehicle touched by a multi-step case.
+    """
     _save_case_visualization_matplotlib(
         save_path, coop_pc, boxes, yellow_points, title
     )
@@ -946,12 +967,14 @@ def build_insert_cases(
     state: Optional[dict] = None,
     candidate_points: Optional[Tuple[np.ndarray, np.ndarray]] = None,
 ) -> List[dict]:
+    """Insert the vehicle mesh at up to *count* DISTINCT road positions."""
     del ref
     state = state or {}
     region = args.mutation_region
     ego_side_only = region == "ego_only"
     coop_pc = state.get("coop_pc", data["coop_pc"])
     ego_pc = state.get("ego_pc", data["ego_pc"])
+    coop_to_ego = compute_transform(data["coop_pose"], data["ego_pose"])
     coop_params = copy.deepcopy(state.get("coop_params", data["coop_params"]))
     ego_params = copy.deepcopy(state.get("ego_params", data["ego_params"]))
     coop_vehicles = coop_params.setdefault("vehicles", {})
@@ -1100,25 +1123,19 @@ def build_insert_cases(
 
         ego_result = None
         if region == "overlap":
-            ego_rz = transform_yaw_between_frames(
-                float(coop_result.get("rz_degree", 0.0)),
-                data["coop_pose"],
-                data["ego_pose"],
-            )
-            ego_target_extent = (
-                np.asarray(coop_result["extent"], dtype=np.float64) * 1.0
-            ).tolist()
+            full_size = 2.0 * np.asarray(coop_result["extent"], dtype=np.float64)
             with working_directory(_ROOT):
                 ego_result = insert_object(
                     point_cloud=this_ego_pc,
                     road_pc=data["ego_road"],
-                    position=pos_ego.tolist(),
+                    position=pos_coop.tolist(),
                     mesh_path=str(mesh_path),
                     non_road_pc=data["ego_non_road"]
                     if args.check_non_road_overlap else None,
                     existing_vehicle_corners=ego_existing_corners,
-                    rz_degree=ego_rz,
-                    target_extent=ego_target_extent,
+                    rz_degree=coop_result["rz_degree"],
+                    target_extent=full_size.tolist(),
+                    source_to_lidar=coop_to_ego,
                 )
             if not ego_result.get("success"):
                 if args.verbose_failures:
@@ -1171,6 +1188,10 @@ def build_insert_cases(
                 "inserted_center_coop": [
                     float(v) for v in np.asarray(coop_result["center"]).tolist()
                 ],
+                "inserted_center_ego": transform_points(
+                    np.asarray(coop_result["center"]).reshape(1, 3),
+                    coop_to_ego,
+                )[0].tolist(),
                 "inserted_extent": [
                     float(v) for v in np.asarray(coop_result["extent"]).tolist()
                 ],
@@ -1200,6 +1221,14 @@ def build_delete_cases(
     count: int,
     state: Optional[dict] = None,
 ) -> List[dict]:
+    """Remove up to *count* DISTINCT deletable vehicles, one per returned case.
+
+    Deletion candidates cover ALL vehicles currently in the scene — the
+    original source-scene vehicles as well as vehicles inserted in earlier
+    steps (state["coop_params"]).  The ONLY vehicle that may not be deleted is
+    the one inserted by the most recent step, tracked in
+    state["last_inserted_key"].
+    """
     del ref
     state = state or {}
     region = args.mutation_region
@@ -1406,6 +1435,7 @@ def _baseline_case_dir(
     ref: FrameRef,
     process: str = "fuzz",
 ) -> Path:
+    """Deterministic directory name for a frame's pristine (un-mutated) case."""
     if process == "fuzz":
         name = f"case_{iteration:06d}_baseline"
     else:
@@ -1425,29 +1455,24 @@ def run_source_inference(
     run_inference_fn,
     process: str = "fuzz",
 ) -> Optional[dict]:
-    baseline_dir = _baseline_case_dir(
-        Path(args.output_dir), iteration, ref, process=process
-    )
-    baseline_dir.mkdir(parents=True, exist_ok=True)
-    save_case(
-        baseline_dir,
-        args.output_timestamp,
-        args.ego_id,
-        args.coop_id,
-        data["ego_pc"],
-        data["coop_pc"],
-        data["ego_params"],
-        data["coop_params"],
-    )
+    """Run the model on the pristine source frame and save it as the baseline.
 
+    The frame is saved verbatim (un-mutated) into baseline_cases/ so it can be
+    re-inferred later, then passed through the same inference pipeline as the
+    mutated candidates.  Returns the baseline's metadata record (with fitness /
+    inference attached), or None when inference is unavailable or fails.
+    """
+    def save_baseline(case_dir, metadata):
+        save_case(
+            case_dir, args.output_timestamp, args.ego_id, args.coop_id,
+            data["ego_pc"], data["coop_pc"], data["ego_params"], data["coop_params"],
+        )
+        save_yaml(metadata, case_dir / "metadata.yaml")
+
+    primary = "fuzz" if process == "both" else process
+    baseline_dir = _baseline_case_dir(Path(args.output_dir), iteration, ref, primary)
     record = _case_metadata(
-        copy.deepcopy({
-            "operation": "baseline",
-            "coop_pc": data["coop_pc"],
-            "ego_params": data["ego_params"],
-            "coop_params": data["coop_params"],
-            "mutation": {},
-        }),
+        {"operation": "baseline", "mutation": {}},
         baseline_dir.name,
         baseline_dir,
         args.output_timestamp,
@@ -1459,10 +1484,10 @@ def run_source_inference(
         0,
         None,
         None,
-        process,
+        primary,
     )
     record["candidate_index"] = 0
-    save_yaml(record, baseline_dir / "metadata.yaml")
+    save_baseline(baseline_dir, record)
 
     try:
         inference = run_inference_fn(args, [baseline_dir])
@@ -1471,16 +1496,45 @@ def run_source_inference(
             f"  baseline inference failed "
             f"({type(exc).__name__}: {exc}); mutations will score without it"
         )
-        return None
+        inference = None
 
-    annotated = annotate_cases_with_inference(
-        [record], inference, args.fitness_threshold
-    )[0]
-    save_yaml(annotated, baseline_dir / "metadata.yaml")
-    return annotated
+    if inference is not None:
+        annotate_cases_with_inference([record], inference, args.fitness_threshold)
+        save_yaml(record, baseline_dir / "metadata.yaml")
+
+    if process == "both":
+        random_dir = _baseline_case_dir(Path(args.output_dir), iteration, ref, "random")
+        replica = copy.deepcopy(record)
+        replica.update(
+            case_name=random_dir.name, case_dir=str(random_dir),
+            process="random", selection_strategy="random",
+            baseline_inference_source=baseline_dir.name,
+        )
+        difference = (replica.get("inference") or {}).get("difference_case") or {}
+        meta = difference.get("meta") or {}
+        if meta.get("folder_name") == baseline_dir.name:
+            meta["folder_name"] = random_dir.name
+        save_baseline(random_dir, replica)
+
+    return record if inference is not None else None
+
+
+def prepare_source_frame(
+    iteration: int, ref: FrameRef, args, run_inference_fn, process: str
+) -> SourceFrame:
+    """Load and optionally score the pristine source once per iteration."""
+    paths = frame_paths(ref, args.ego_id, args.coop_id)
+    data = load_frame_data(paths, args.road_label, args.road_source)
+    baseline = None
+    if run_inference_fn is not None:
+        baseline = run_source_inference(
+            iteration, ref, paths, data, args, run_inference_fn, process=process
+        )
+    return SourceFrame(paths, data, baseline)
 
 
 def _baseline_payload_for_cases(baseline: Optional[dict]) -> Optional[dict]:
+    """Per-candidate baseline snapshot to embed in each mutated case's metadata."""
     if baseline is None:
         return None
     return {
@@ -1502,6 +1556,7 @@ def _make_case_dir(
     ref: FrameRef,
     process: str = "fuzz",
 ) -> Path:
+    """Deterministic directory name for a candidate at (frame, step, op, seed)."""
     if process == "fuzz":
         name = f"case_{iteration:06d}_step{step:02d}_{operation}_s{seed_index:02d}"
     else:
@@ -1575,9 +1630,39 @@ def evolve_one_frame(
     mesh_path: Optional[Path],
     run_inference_fn=None,
     process: str = "fuzz",
+    source: Optional[SourceFrame] = None,
 ) -> Optional[dict]:
-    paths = frame_paths(ref, args.ego_id, args.coop_id)
-    data = load_frame_data(paths, args.road_label, args.road_source)
+    """Beam-search mutation of a single source frame.
+
+    Starting from the pristine frame, for each of up to *ops_per_case* steps:
+     1. expand the current seed scene into *candidates_per_step* DISTINCT
+        offspring (different insertion positions / different vehicles deleted);
+     2. save every candidate to disk and (when *run_inference_fn* is given) run
+        the model on them — *run_inference_fn(args, case_dirs)* — scoring each
+        with *compute_fitness*;
+     3. pick the best candidate as the next step's seed only when its fitness
+        improves over the current seed; otherwise keep the current seed and try
+        another mutation step.
+
+    When *run_inference_fn* is given, the pristine source frame is first saved
+    to baseline_cases/ and inferred (see run_source_inference).  Its fitness is
+    the seed fitness of step 1, and each mutated candidate's metadata carries a
+    *baseline* snapshot so the mutation's effect is compared against the
+    untouched scene.
+
+    *process* controls how the seed for the next step is selected:
+    "fuzz" keeps the highest-fitness candidate, while "random" samples one of
+    the current step candidates uniformly.  Inference can still be run in
+    random mode, but its scores are recorded only as metadata.
+
+    Returns the metadata dict of the FINAL (best-at-last-step) case, or None if
+    no candidate could be produced at the first step.  Candidates from every
+    step stay on disk and are recorded in *case_records* so the full search
+    space is reviewable.
+    """
+    if source is None:
+        source = prepare_source_frame(iteration, ref, args, run_inference_fn, process)
+    paths, data, baseline = source.paths, source.data, source.baseline
     setup_yellow_ego = None
     setup_yellow_coop = None
     need_visualization = args.save_visualizations or args.show_visualization
@@ -1598,12 +1683,6 @@ def evolve_one_frame(
         if setup_yellow_ego is not None and setup_yellow_coop is not None
         else None
     )
-
-    baseline = None
-    if run_inference_fn is not None:
-        baseline = run_source_inference(
-            iteration, ref, paths, data, args, run_inference_fn, process=process
-        )
 
     state = {
         "coop_pc": data["coop_pc"],
@@ -1688,6 +1767,7 @@ def evolve_one_frame(
             print(f"  step {step}: no feasible {operation} candidate — stopping")
             break
 
+
         step_records: List[dict] = []
         for seed_index, case in enumerate(cases):
             case["step"] = step
@@ -1718,6 +1798,7 @@ def evolve_one_frame(
                     f"{args.output_timestamp}_"
                     f"{case['operation']}_step{step}_vis.png"
                 )
+
                 viz_ego = case.get("viz_coords") == "ego"
                 save_case_visualization(
                     vis_path,
@@ -1769,6 +1850,7 @@ def evolve_one_frame(
                 args.fitness_threshold,
                 baseline_fitness=baseline_fitness,
             )
+
             for record in step_records:
                 save_yaml(record, Path(record["case_dir"]) / "metadata.yaml")
 
@@ -1920,6 +2002,7 @@ def prepare_eval_model_dir(model_dir: Path, eval_dir: Path, validate_dir: Path):
 
 
 def run_inference(args, case_dirs: Sequence[Path]) -> dict:
+
     eval_model_dir = Path(args.output_dir) / "inference_model"
     staging_dir = Path(args.output_dir) / "inference_staging"
     if staging_dir.exists():
@@ -1963,6 +2046,10 @@ def run_inference(args, case_dirs: Sequence[Path]) -> dict:
     log_dir.mkdir(parents=True, exist_ok=True)
     (log_dir / "stdout.txt").write_text(completed.stdout)
     (log_dir / "stderr.txt").write_text(completed.stderr)
+    if completed.returncode != 0:
+        raise RuntimeError(
+            f"inference exited with code {completed.returncode}, see {log_dir / 'stderr.txt'}"
+        )
 
     output_dir = eval_model_dir / "compare_ego_v2x"
     results = {
@@ -1988,6 +2075,7 @@ def run_inference(args, case_dirs: Sequence[Path]) -> dict:
 
 
 def compute_fitness(case_meta: dict, inference_results: Optional[dict]) -> Optional[float]:
+
     inference = case_meta.get("inference") or {}
     if not inference:
         return None
@@ -2004,6 +2092,7 @@ def annotate_cases_with_inference(
     fitness_threshold: float,
     baseline_fitness: Optional[float] = None,
 ) -> List[dict]:
+
     if not inference_results:
         for record in case_records:
             record["fitness"] = compute_fitness(record, None)
@@ -2104,8 +2193,8 @@ def parse_args():
                         default="fuzz",
                         help="Process to run: fitness-guided fuzzing, random "
                              "candidate selection, or both. In both mode each "
-                             "selected source frame is processed once by each "
-                             "strategy. (default: fuzz)")
+                             "strategy shares the same baseline inference for "
+                             "each iteration. (default: fuzz)")
     parser.add_argument("--ops-per-case", type=int, default=1,
                         help="Number of beam-search mutation steps applied to "
                              "each selected scene. Every step expands the "
@@ -2226,9 +2315,25 @@ def main():
     run_inference_fn = run_inference if args.run_inference else None
 
     processes = enabled_processes(args)
+
     case_records: List[dict] = []
     for iteration in range(args.iterations):
         ref = frames[int(rng.integers(len(frames)))]
+        if args.process == "both" and run_inference_fn is not None:
+            print(
+                f"[{iteration + 1}/{args.iterations}] shared baseline (fuzz + random) "
+                f"{ref.scenario}/{ref.frame}"
+            )
+        try:
+            source = prepare_source_frame(
+                iteration, ref, args, run_inference_fn, args.process
+            )
+        except Exception as exc:
+            print(
+                f"[{iteration + 1}/{args.iterations}] source skipped "
+                f"{ref.scenario}/{ref.frame}: {type(exc).__name__}: {exc}"
+            )
+            continue
         for process in processes:
             print(
                 f"[{iteration + 1}/{args.iterations}] {process} "
@@ -2243,6 +2348,7 @@ def main():
                     mesh_path,
                     run_inference_fn=run_inference_fn,
                     process=process,
+                    source=source,
                 )
             except Exception as exc:
                 print(
